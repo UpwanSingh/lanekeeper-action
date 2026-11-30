@@ -20689,6 +20689,11 @@ var init_model = __esm({
       /** Arity before/after for callables, so rules can tell compatible signature changes from breaking ones. */
       arityBefore: AritySchema.optional(),
       arityAfter: AritySchema.optional(),
+      /**
+       * A shape change (class, interface, object type) that keeps every member and only adds members declared
+       * optional: code that builds or reads the old shape still compiles, so R6 doesn't warn.
+       */
+      additive: external_exports.boolean().optional(),
       /** Local only: the new signature text, used in agent-facing messages. Stripped before sync. */
       signatureText: external_exports.string().optional(),
       /** Local only: line range of the symbol in the lane's current version. */
@@ -33816,6 +33821,7 @@ function laneIndex(set2) {
       const isSig = change.changeType === "signature_changed";
       if (!isSig && !GONE.has(change.changeType)) continue;
       const rule = !isSig ? "R3" : CALLABLE.has(change.kind) ? "R2" : "R6";
+      if (rule === "R6" && change.additive) continue;
       if (silenced(change, rule)) continue;
       const short = shortName(change.symbolId);
       push(index.apiBySymbol, change.symbolId, index.api.length);
@@ -36630,6 +36636,8 @@ function declareClass2(ctx, node2, prefix, exported, fallbackName) {
     normalizedText(tp),
     normalizedText(heritage)
   ];
+  const fixed = [...shape];
+  const members2 = [];
   const qualified = `${prefix}${name2}.`;
   const methodIds = /* @__PURE__ */ new Set();
   const ctorArities = [];
@@ -36654,9 +36662,9 @@ function declareClass2(ctx, node2, prefix, exported, fallbackName) {
         } else if (memberName) {
           const modifiers = member.children.filter((c) => c && !c.isNamed && c.type !== "=" && c.type !== ";").map((c) => c.type).join(" ");
           const access = member.namedChildren.find((c) => c?.type === "accessibility_modifier")?.text ?? "";
-          shape.push(
-            `field:${access}:${modifiers}:${memberName.text}:${normalizedText(member.childForFieldName("type"))}`
-          );
+          const field = `field:${access}:${modifiers}:${memberName.text}:${normalizedText(member.childForFieldName("type"))}`;
+          shape.push(field);
+          members2.push(memberHash(field, hasChild(member, "?")));
         }
         break;
       }
@@ -36670,6 +36678,7 @@ function declareClass2(ctx, node2, prefix, exported, fallbackName) {
         if (methodName === "constructor") {
           const ctor = callableParts(ctx, member);
           shape.push("ctor", ...ctor.parts);
+          fixed.push("ctor", ...ctor.parts);
           ctorArities.push(ctor.arity);
         }
         const accessor = member.children.find((c) => c && (c.type === "get" || c.type === "set"))?.type ?? "";
@@ -36687,9 +36696,11 @@ function declareClass2(ctx, node2, prefix, exported, fallbackName) {
       }
       case "index_signature":
         shape.push(`index:${normalizedText(member)}`);
+        members2.push(memberHash(`index:${normalizedText(member)}`, false));
         break;
     }
   }
+  const merged2 = ctx.symbols.has(`${prefix}${name2}`);
   addSymbol2(
     ctx,
     node2,
@@ -36704,7 +36715,25 @@ function declareClass2(ctx, node2, prefix, exported, fallbackName) {
     ctorArities.length === 1 ? ctorArities[0] : void 0,
     methodIds
   );
+  setShape(ctx, `${prefix}${name2}`, merged2 ? void 0 : { fixed: hashTokens(fixed), members: members2 });
 }
+function memberHash(text, optional3) {
+  return `${hashTokens([text])}${optional3 ? "?" : ""}`;
+}
+function setShape(ctx, qualifiedName, shape) {
+  const symbol2 = ctx.symbols.get(qualifiedName);
+  if (!symbol2) return;
+  if (shape) symbol2.shape = shape;
+  else delete symbol2.shape;
+}
+var OBJECT_BODIES = /* @__PURE__ */ new Set(["interface_body", "object_type"]);
+var MEMBER_TYPES = /* @__PURE__ */ new Set([
+  "property_signature",
+  "method_signature",
+  "call_signature",
+  "construct_signature",
+  "index_signature"
+]);
 function addMethod(ctx, member, name2, prefix, exported, accessor, isStatic) {
   const { parts: parts2, arity: arity2, text, isAsync } = callableParts(ctx, member);
   const sigText = `${isAsync ? "async " : ""}${isStatic ? "static " : ""}${accessor ? `${accessor} ` : ""}${name2}${text}`;
@@ -36737,6 +36766,7 @@ function declareTypeLike(ctx, node2, prefix, exported) {
     (c) => c?.type === "extends_type_clause" || c?.type === "extends_clause"
   );
   const keyword = kind === "type" ? "type" : kind;
+  const merged2 = ctx.symbols.has(`${prefix}${name2}`);
   addSymbol2(
     ctx,
     node2,
@@ -36747,6 +36777,19 @@ function declareTypeLike(ctx, node2, prefix, exported) {
     [hasChild(node2, "const") ? "const" : "", normalizedText(tp), normalizedText(ext), normalizedText(body2)],
     body2,
     `${keyword} ${name2}${tp ? squash(tp.text) : ""}`
+  );
+  const objectBody = body2 && OBJECT_BODIES.has(body2.type) && kind !== "enum";
+  setShape(
+    ctx,
+    `${prefix}${name2}`,
+    merged2 || !objectBody ? void 0 : {
+      fixed: hashTokens([
+        hasChild(node2, "const") ? "const" : "",
+        normalizedText(tp),
+        normalizedText(ext)
+      ]),
+      members: body2.namedChildren.filter((m) => !!m && MEMBER_TYPES.has(m.type)).map((m) => memberHash(normalizedText(m), hasChild(m, "?")))
+    }
   );
 }
 function declareVariables(ctx, node2, prefix, exported) {
@@ -37488,6 +37531,14 @@ function symbolChange(laneId, s, changeType, before) {
   if (arityBefore) c.arityBefore = arityBefore;
   return c;
 }
+function additiveShape(before, after) {
+  if (!before || !after || before.fixed !== after.fixed) return false;
+  const now = new Set(after.members);
+  if (!before.members.every((m) => now.has(m))) return false;
+  const was = new Set(before.members);
+  const added = after.members.filter((m) => !was.has(m));
+  return added.length > 0 && added.every((m) => m.endsWith("?"));
+}
 function specialChanges(path, before, after) {
   const out2 = [];
   const factsBefore = before?.facts ?? [];
@@ -37574,8 +37625,10 @@ function diffFile(input2) {
     const b = beforeSyms.get(name2);
     let change = null;
     if (b && b.id === a.id) {
-      if (b.signatureHash !== a.signatureHash) change = symbolChange(laneId, a, "signature_changed", b);
-      else if (b.bodyHash !== a.bodyHash) change = symbolChange(laneId, a, "body_changed", b);
+      if (b.signatureHash !== a.signatureHash) {
+        change = symbolChange(laneId, a, "signature_changed", b);
+        if (additiveShape(b.shape, a.shape)) change.additive = true;
+      } else if (b.bodyHash !== a.bodyHash) change = symbolChange(laneId, a, "body_changed", b);
     } else if (!partial2) {
       result.added.push(a);
       if (silenced2) result.suppressedSymbols.set(a.id, silenced2);
