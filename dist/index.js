@@ -9724,11 +9724,11 @@ var init_nl = __esm({
           case "too_small": {
             const adj = issue2.inclusive ? ">=" : ">";
             const sizing = getSizing(issue2.origin);
-            const shortName2 = issue2.origin === "date" ? "vroeg" : issue2.origin === "string" ? "kort" : "klein";
+            const shortName3 = issue2.origin === "date" ? "vroeg" : issue2.origin === "string" ? "kort" : "klein";
             if (sizing) {
-              return `Te ${shortName2}: verwacht dat ${issue2.origin} ${adj}${issue2.minimum.toString()} ${sizing.unit} ${sizing.verb}`;
+              return `Te ${shortName3}: verwacht dat ${issue2.origin} ${adj}${issue2.minimum.toString()} ${sizing.unit} ${sizing.verb}`;
             }
-            return `Te ${shortName2}: verwacht dat ${issue2.origin} ${adj}${issue2.minimum.toString()} is`;
+            return `Te ${shortName3}: verwacht dat ${issue2.origin} ${adj}${issue2.minimum.toString()} is`;
           }
           case "invalid_format": {
             const _issue = issue2;
@@ -20729,7 +20729,12 @@ var init_model = __esm({
       path: external_exports.string(),
       status: FileStatusSchema,
       oldPath: external_exports.string().optional(),
-      hunks: external_exports.array(HunkSchema)
+      hunks: external_exports.array(HunkSchema),
+      /**
+       * The git blob id of the file's new content (keyed in hashed sync). Equal on two lanes means both end with the same
+       * file, which merges cleanly, so R4 doesn't report it; across machines that is the only way to tell.
+       */
+      contentHash: external_exports.string().max(128).optional()
     });
     SpecialChangeSchema = external_exports.discriminatedUnion("kind", [
       external_exports.object({
@@ -21186,6 +21191,8 @@ var init_ipc = __esm({
       ack: external_exports.object({ clashId: external_exports.string().min(1) }),
       explain: external_exports.object({ clashId: external_exports.string().min(1) }),
       touching: Where.extend({ file: external_exports.string().min(1), symbol: external_exports.string().optional() }),
+      /** Blast-radius triage of the lane containing cwd (PLAN-V3 F1). */
+      triage: Where,
       suppress: external_exports.object({ clashId: external_exports.string().min(1) }),
       mergePlan: external_exports.object({}).optional(),
       reindex: external_exports.object({}).optional(),
@@ -21198,6 +21205,236 @@ var init_ipc = __esm({
       importUsage: external_exports.object({ path: external_exports.string().min(1), sessionId: external_exports.string().min(1).max(200) }),
       shutdown: external_exports.object({}).optional()
     };
+  }
+});
+
+// ../protocol/src/triage.ts
+function tierOfReasons(reasons) {
+  let tier = "contained";
+  for (const r of reasons) {
+    const t = TRIAGE_REASON_TIER[r.code];
+    if (TIER_RANK[t] > TIER_RANK[tier]) tier = t;
+  }
+  return tier;
+}
+var TriageTierSchema, TRIAGE_REASON_TIER, REASON_CODES, TIER_RANK, MAX_TRIAGE_API_CHANGES, MAX_TRIAGE_USERS_PER_CHANGE, MAX_TRIAGE_REASONS, TriageReasonSchema, TriageUserRefSchema, TriageApiChangeSchema, TriageReportSchema, TRIAGE_TIER_TEXT, TRIAGE_TIER_MEANS, TRIAGE_REASON_TEXT;
+var init_triage = __esm({
+  "../protocol/src/triage.ts"() {
+    "use strict";
+    init_zod();
+    init_model();
+    TriageTierSchema = external_exports.enum(["contained", "coordinated", "needs_human"]);
+    TRIAGE_REASON_TIER = {
+      no_api_change: "contained",
+      api_change_users_updated: "coordinated",
+      api_change_unused_elsewhere: "coordinated",
+      special_change_dependency: "coordinated",
+      special_change_lockfile: "coordinated",
+      special_change_route: "coordinated",
+      special_change_env: "coordinated",
+      warn_clash: "coordinated",
+      /** A changed file the engine can't fully see (Tier-2 language, unparsed source, runtime config, deleted asset). */
+      analysis_shallow: "coordinated",
+      breaking_api_change_with_users_elsewhere: "needs_human",
+      special_change_migration: "needs_human",
+      high_clash: "needs_human",
+      policy_requires_review: "needs_human"
+    };
+    REASON_CODES = Object.keys(TRIAGE_REASON_TIER);
+    TIER_RANK = { contained: 0, coordinated: 1, needs_human: 2 };
+    MAX_TRIAGE_API_CHANGES = 200;
+    MAX_TRIAGE_USERS_PER_CHANGE = 50;
+    MAX_TRIAGE_REASONS = 100;
+    TriageReasonSchema = external_exports.strictObject({
+      code: external_exports.enum(REASON_CODES),
+      /** The symbol the reason is about, when there is one. */
+      symbolId: external_exports.string().max(500).optional(),
+      detail: external_exports.string().max(300).optional()
+    });
+    TriageUserRefSchema = external_exports.strictObject({
+      where: external_exports.enum(["base", "lane"]),
+      laneId: external_exports.string().max(200).optional(),
+      file: external_exports.string().max(1e3),
+      line: external_exports.number().int().min(1)
+    }).refine((u) => u.where === "base" || u.laneId !== void 0, {
+      message: "a use in another lane names that lane"
+    });
+    TriageApiChangeSchema = external_exports.strictObject({
+      symbolId: external_exports.string().max(500),
+      kind: SymbolKindSchema,
+      changeType: ChangeTypeSchema,
+      file: external_exports.string().max(1e3),
+      /** Uses updated in this same change. */
+      usersUpdatedHere: external_exports.number().int().min(0),
+      /** Uses elsewhere, capped; the total counts all of them. */
+      usersElsewhere: external_exports.array(TriageUserRefSchema).max(MAX_TRIAGE_USERS_PER_CHANGE),
+      usersElsewhereTotal: external_exports.number().int().min(0)
+    }).refine((c) => c.usersElsewhereTotal >= c.usersElsewhere.length, {
+      message: "usersElsewhereTotal counts at least the listed uses"
+    });
+    TriageReportSchema = external_exports.strictObject({
+      subject: external_exports.strictObject({ kind: external_exports.enum(["lane", "pr"]), id: external_exports.string().min(1).max(200) }),
+      baseCommit: external_exports.string().max(64),
+      computedAt: external_exports.iso.datetime(),
+      tier: TriageTierSchema,
+      reasons: external_exports.array(TriageReasonSchema).min(1).max(MAX_TRIAGE_REASONS),
+      apiChanges: external_exports.array(TriageApiChangeSchema).max(MAX_TRIAGE_API_CHANGES),
+      special: external_exports.array(SpecialChangeSchema).max(MAX_TRIAGE_API_CHANGES),
+      clashes: external_exports.strictObject({ high: external_exports.number().int().min(0), warn: external_exports.number().int().min(0) }),
+      /** Policy tags on the paths it touches (e.g. "auth", "payments"); from org/repo policies. */
+      policyTags: external_exports.array(external_exports.string().max(100)).max(50)
+    }).superRefine((r, ctx) => {
+      if (r.tier !== tierOfReasons(r.reasons))
+        ctx.addIssue({ code: "custom", path: ["tier"], message: `tier must be ${tierOfReasons(r.reasons)}` });
+      if (r.clashes.high > 0 && !r.reasons.some((x) => x.code === "high_clash"))
+        ctx.addIssue({ code: "custom", path: ["reasons"], message: "high clashes need the high_clash reason" });
+    });
+    TRIAGE_TIER_TEXT = {
+      contained: "contained",
+      coordinated: "coordinated",
+      needs_human: "needs a human"
+    };
+    TRIAGE_TIER_MEANS = {
+      contained: "Safe to land on green CI.",
+      coordinated: "It changes things other code can feel; a quick look is enough.",
+      needs_human: "Review this one before it lands."
+    };
+    TRIAGE_REASON_TEXT = {
+      no_api_change: "No API that other code uses changes.",
+      api_change_users_updated: "Changes an API; every known use is updated in the same change",
+      api_change_unused_elsewhere: "Changes an API that nothing else uses yet",
+      special_change_dependency: "Changes a dependency.",
+      special_change_lockfile: "Changes a lockfile.",
+      special_change_route: "Adds or changes an HTTP route.",
+      special_change_env: "Adds or changes an environment variable.",
+      warn_clash: "Has warn-level clashes with other lanes or pull requests.",
+      analysis_shallow: "Includes files Lanekeeper can't fully analyze",
+      breaking_api_change_with_users_elsewhere: "Breaks an API that other code still uses",
+      special_change_migration: "Adds or edits a database migration.",
+      high_clash: "Has a high-severity clash with another lane or pull request.",
+      policy_requires_review: "Touches paths your policy marks for review."
+    };
+  }
+});
+
+// ../protocol/src/landing.ts
+var LANDING_STATES, LandingStateSchema, FINAL, RemovedBecauseSchema, MAX_QUEUE_ENTRIES, LandingFailureSchema, GITHUB_LOGIN, RUN_URL, PAST_APPROVAL, LandingEntrySchema, LandingQueueSchema, LandingEventSchema;
+var init_landing = __esm({
+  "../protocol/src/landing.ts"() {
+    "use strict";
+    init_zod();
+    init_triage();
+    LANDING_STATES = [
+      "queued",
+      "testing",
+      "merging",
+      "waiting_approval",
+      "landed",
+      "removed"
+    ];
+    LandingStateSchema = external_exports.enum(LANDING_STATES);
+    FINAL = /* @__PURE__ */ new Set(["landed", "removed"]);
+    RemovedBecauseSchema = external_exports.enum([
+      /** Built or tested together with the pull requests ahead of it, it failed (bisected to this one). */
+      "failed_together",
+      /** It doesn't merge cleanly onto the base plus everything ahead of it. */
+      "conflicts",
+      /** Someone took it out (label removed, closed, or removed on the dashboard). */
+      "dequeued",
+      /** Closed or merged outside the queue. */
+      "closed",
+      /** Its policy or tier needed an approval that was refused. */
+      "rejected"
+    ]);
+    MAX_QUEUE_ENTRIES = 100;
+    LandingFailureSchema = external_exports.strictObject({
+      step: external_exports.enum(["build", "test", "merge"]),
+      exitCode: external_exports.number().int().min(-1).max(255).optional(),
+      /** The other pull requests in the combined run. */
+      with: external_exports.array(external_exports.number().int().positive()).max(MAX_QUEUE_ENTRIES)
+    });
+    GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+    RUN_URL = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/actions\/runs\/\d+$/;
+    PAST_APPROVAL = /* @__PURE__ */ new Set(["testing", "merging", "landed"]);
+    LandingEntrySchema = external_exports.strictObject({
+      pr: external_exports.number().int().positive(),
+      headSha: external_exports.string().regex(/^[0-9a-f]{40}$/),
+      state: LandingStateSchema,
+      /** How it joined: the land label, the "land contained and coordinated automatically" setting, or the dashboard. */
+      via: external_exports.enum(["label", "auto", "dashboard"]),
+      /** Its triage tier when it last joined or changed (F1); needs_human waits for approval before testing. */
+      tier: TriageTierSchema.optional(),
+      enqueuedAt: external_exports.iso.datetime(),
+      updatedAt: external_exports.iso.datetime(),
+      /** Combined runs it has been part of. */
+      attempts: external_exports.number().int().min(0).max(1e3),
+      removedBecause: RemovedBecauseSchema.optional(),
+      /** Set when it failed together with others or didn't merge (removed for failed_together or conflicts). */
+      failure: LandingFailureSchema.optional(),
+      /** Who approved it, for a pull request that needs a human (a GitHub login, from a review or the dashboard). */
+      approvedBy: external_exports.string().regex(GITHUB_LOGIN).optional(),
+      /** The workflow run that tested it or found it failing. */
+      runUrl: external_exports.string().regex(RUN_URL).optional(),
+      /** Pull requests the merge planner puts before it (an API change it uses, an earlier migration). */
+      after: external_exports.array(external_exports.number().int().positive()).max(MAX_QUEUE_ENTRIES).optional()
+    }).superRefine((e, ctx) => {
+      if (e.state === "removed" !== (e.removedBecause !== void 0))
+        ctx.addIssue({
+          code: "custom",
+          path: ["removedBecause"],
+          message: "a removed entry says why, and only a removed entry does"
+        });
+      const failed = e.removedBecause === "failed_together" || e.removedBecause === "conflicts";
+      if (failed !== (e.failure !== void 0))
+        ctx.addIssue({
+          code: "custom",
+          path: ["failure"],
+          message: "a pull request removed for a failed run says what failed, and only then"
+        });
+      if (PAST_APPROVAL.has(e.state) && (e.tier === void 0 || e.tier === "needs_human") && !e.approvedBy)
+        ctx.addIssue({
+          code: "custom",
+          path: ["approvedBy"],
+          message: "a pull request that needs a human, or has no triage, needs an approval before it runs"
+        });
+      if (e.via === "auto" && e.tier !== "contained" && e.tier !== "coordinated")
+        ctx.addIssue({
+          code: "custom",
+          path: ["via"],
+          message: "only contained or coordinated pull requests join automatically"
+        });
+    });
+    LandingQueueSchema = external_exports.strictObject({
+      repoId: external_exports.string().min(1).max(64),
+      baseRef: external_exports.string().min(1).max(255),
+      /** Bumped on every write; a write that names an older version is refused (two workflow runs at once). */
+      version: external_exports.number().int().min(0),
+      updatedAt: external_exports.iso.datetime(),
+      /** Live entries in landing order, then the latest landed and removed ones. */
+      entries: external_exports.array(LandingEntrySchema).max(MAX_QUEUE_ENTRIES)
+    }).superRefine((q, ctx) => {
+      const seen = /* @__PURE__ */ new Set();
+      for (const e of q.entries) {
+        if (!FINAL.has(e.state) && seen.has(e.pr))
+          ctx.addIssue({ code: "custom", path: ["entries"], message: `#${e.pr} is in the queue twice` });
+        if (!FINAL.has(e.state)) seen.add(e.pr);
+      }
+      const busy = q.entries.filter((e) => e.state === "testing" || e.state === "merging").length;
+      if (busy > 1)
+        ctx.addIssue({
+          code: "custom",
+          path: ["entries"],
+          message: "only one entry can be testing or merging"
+        });
+    });
+    LandingEventSchema = external_exports.strictObject({
+      pr: external_exports.number().int().positive(),
+      headSha: external_exports.string().regex(/^[0-9a-f]{40}$/),
+      state: external_exports.enum(["landed", "removed"]),
+      at: external_exports.iso.datetime(),
+      removedBecause: RemovedBecauseSchema.optional(),
+      attempts: external_exports.number().int().min(0).max(1e3)
+    });
   }
 });
 
@@ -21442,10 +21679,12 @@ var init_src = __esm({
     init_hashed();
     init_ids();
     init_ipc();
+    init_landing();
     init_model();
     init_report();
     init_sync();
     init_telemetry();
+    init_triage();
   }
 });
 
@@ -33849,6 +34088,13 @@ function fits(arity2, n, keywords) {
 function widens(before, after) {
   return after.min <= before.min && (after.max === null || before.max !== null && after.max >= before.max);
 }
+function callersStillFit(change) {
+  const { arityBefore: before, arityAfter: after } = change;
+  if (!before || !after || !widens(before, after)) return false;
+  if (!after.keywords) return true;
+  if (!before.keywords) return false;
+  return before.keywords.every((k) => after.keywords.includes(k));
+}
 function silenced(item, rule) {
   return item.suppressedRules?.some((r) => r === "*" || r === rule) ?? false;
 }
@@ -34001,6 +34247,7 @@ function mergedSpans(f) {
 }
 function filesOverlap(fa, fb) {
   if (fa.status === "D" && fb.status === "D") return false;
+  if (fa.contentHash !== void 0 && fa.contentHash === fb.contentHash) return false;
   if (fa.status === "D" || fb.status === "D" || fa.status === "A" && fb.status === "A") return true;
   const a = mergedSpans(fa);
   const b = mergedSpans(fb);
@@ -34436,6 +34683,114 @@ var PricingSchema = external_exports.object({
   models: external_exports.record(external_exports.string(), ModelRateSchema)
 });
 var DEFAULT_PRICING = PricingSchema.parse(pricing_default);
+
+// ../rules/src/triage.ts
+init_src();
+var DEEP = /\.(?:[cm]?[jt]sx?|py)$/i;
+var PROSE = /(?:\.(?:md|mdx|markdown|txt|rst|adoc)|(?:^|\/)(?:LICENSE|LICENCE|NOTICE|AUTHORS|CHANGELOG)[^/]*)$/i;
+var CALLABLES = /* @__PURE__ */ new Set(["function", "method"]);
+function breaks(c) {
+  if (!c.exported) return false;
+  switch (c.changeType) {
+    case "removed":
+    case "renamed":
+    case "moved":
+      return true;
+    case "signature_changed":
+      return CALLABLES.has(c.kind) ? !callersStillFit(c) : c.additive !== true;
+    default:
+      return false;
+  }
+}
+var shortName2 = (symbolId) => symbolId.slice(symbolId.lastIndexOf("#") + 1).split(".").at(-1) ?? "";
+function usesIn(set2, symbolId) {
+  const name2 = shortName2(symbolId);
+  return set2.referencesAdded.filter(
+    (r) => r.resolved === symbolId || r.resolved === void 0 && r.confidence >= 0.8 && r.targetName === name2
+  );
+}
+var RANK = { contained: 0, coordinated: 1, needs_human: 2 };
+var SPECIAL_REASON = {
+  migration: "special_change_migration",
+  dependency: "special_change_dependency",
+  lockfile: "special_change_lockfile",
+  route: "special_change_route",
+  env: "special_change_env"
+};
+function triage(input2) {
+  const { lane } = input2;
+  const edited = /* @__PURE__ */ new Map();
+  for (const f of lane.files) {
+    const ranges = f.status === "D" ? [[1, Number.POSITIVE_INFINITY]] : f.hunks.map((h2) => [h2.oldStart, h2.oldStart + Math.max(h2.oldLines, 1) - 1]);
+    for (const path of f.oldPath ? [f.path, f.oldPath] : [f.path]) edited.set(path, ranges);
+  }
+  const rewritten = (u) => (edited.get(u.file) ?? []).some(([from, to]) => u.line >= from && u.line <= to);
+  const reasons = [];
+  const apiChanges = [];
+  for (const c of lane.symbolChanges) {
+    if (!breaks(c)) continue;
+    const file2 = parseSymbolId(c.symbolId)?.file ?? "";
+    const base = (input2.baseUses?.(c.symbolId) ?? []).filter((u) => !rewritten(u)).map((u) => ({ where: "base", file: u.file, line: u.line }));
+    const lanes = input2.others.flatMap(
+      (o) => usesIn(o, c.symbolId).map((r) => ({ where: "lane", laneId: o.laneId, file: r.file, line: r.line }))
+    );
+    const elsewhere = [...base, ...lanes];
+    const updatedHere = usesIn(lane, c.symbolId).length;
+    apiChanges.push({
+      symbolId: c.symbolId,
+      kind: c.kind,
+      changeType: c.changeType,
+      file: file2,
+      usersUpdatedHere: updatedHere,
+      usersElsewhere: elsewhere.slice(0, MAX_TRIAGE_USERS_PER_CHANGE),
+      usersElsewhereTotal: elsewhere.length
+    });
+    reasons.push({
+      code: elsewhere.length > 0 ? "breaking_api_change_with_users_elsewhere" : updatedHere > 0 ? "api_change_users_updated" : "api_change_unused_elsewhere",
+      symbolId: c.symbolId
+    });
+  }
+  for (const s of lane.special) reasons.push({ code: SPECIAL_REASON[s.kind], detail: s.file.slice(0, 300) });
+  const newMigrations = new Set(lane.special.filter((s) => s.kind === "migration").map((s) => s.file));
+  for (const f of lane.files)
+    if (!newMigrations.has(f.path) && input2.migration?.(f.path))
+      reasons.push({ code: "special_change_migration", detail: f.path.slice(0, 300) });
+  const high = input2.clashes.filter((c) => c.severity === "high").length;
+  const warn = input2.clashes.filter((c) => c.severity === "warn").length;
+  if (high > 0)
+    reasons.push({ code: "high_clash", detail: `${high} high-severity clash${high === 1 ? "" : "es"}` });
+  if (warn > 0) reasons.push({ code: "warn_clash", detail: `${warn} warning${warn === 1 ? "" : "s"}` });
+  for (const tag of input2.policyTags ?? [])
+    reasons.push({ code: "policy_requires_review", detail: tag.slice(0, 300) });
+  const modelled = /* @__PURE__ */ new Set([
+    ...lane.special.map((s) => s.file),
+    ...lane.files.filter((f) => input2.migration?.(f.path)).map((f) => f.path)
+  ]);
+  const shallow = lane.files.filter((f) => {
+    if (modelled.has(f.path)) return false;
+    if (input2.shallow?.(f.path)) return true;
+    if (f.status !== "D" && PROSE.test(f.path)) return false;
+    return !DEEP.test(f.path);
+  }).map((f) => f.path).sort();
+  const room = Math.max(1, MAX_TRIAGE_REASONS - reasons.length - 1);
+  for (const path of shallow.slice(0, room))
+    reasons.push({ code: "analysis_shallow", detail: path.slice(0, 300) });
+  if (shallow.length > room)
+    reasons.push({ code: "analysis_shallow", detail: `and ${shallow.length - room} more files` });
+  if (reasons.length === 0) reasons.push({ code: "no_api_change" });
+  const bounded = reasons.length <= MAX_TRIAGE_REASONS ? reasons : reasons.map((r, i2) => ({ r, i: i2, rank: RANK[TRIAGE_REASON_TIER[r.code]] })).sort((x, y) => y.rank - x.rank || x.i - y.i).slice(0, MAX_TRIAGE_REASONS).map((x) => x.r);
+  return {
+    subject: input2.subject,
+    baseCommit: lane.baseCommit,
+    computedAt: input2.now,
+    tier: tierOfReasons(bounded),
+    reasons: bounded,
+    apiChanges: apiChanges.slice(0, MAX_TRIAGE_API_CHANGES),
+    special: lane.special.slice(0, MAX_TRIAGE_API_CHANGES),
+    clashes: { high, warn },
+    policyTags: [...input2.policyTags ?? []].slice(0, 50)
+  };
+}
 
 // ../analysis/src/git/index.ts
 init_hash();
@@ -37877,6 +38232,54 @@ async function buildSymbolIndex(cwd, commit, cache2, include = () => true) {
   return index;
 }
 
+// ../analysis/src/changes/base-uses.ts
+init_src();
+var BARREL_HOPS = 4;
+var MAX_BASE_USE_FILES = 2e3;
+async function baseUses(ctx, symbolIds) {
+  const out2 = /* @__PURE__ */ new Map();
+  const modules = /* @__PURE__ */ new Set();
+  for (const id of symbolIds) {
+    const parsed = parseSymbolId(id);
+    if (!parsed) continue;
+    out2.set(id, []);
+    modules.add(parsed.file);
+  }
+  if (modules.size === 0) return out2;
+  const files = [...ctx.index.files.values()];
+  const target = (from, source) => {
+    const t = resolveModule(from.path, from.lang, source, ctx.index);
+    return t.kind === "file" ? t.path : null;
+  };
+  for (let hop = 0; hop < BARREL_HOPS; hop++) {
+    const before = modules.size;
+    for (const f of files)
+      if (!modules.has(f.path) && f.imports.some((i2) => i2.reexport && modules.has(target(f, i2.source) ?? "")))
+        modules.add(f.path);
+    if (modules.size === before) break;
+  }
+  const readers = files.filter((f) => f.imports.some((i2) => !i2.reexport && modules.has(target(f, i2.source) ?? ""))).map((f) => f.path).sort().slice(0, MAX_BASE_USE_FILES);
+  if (readers.length === 0) return out2;
+  const oids = new Map((await lsTree(ctx.repoRoot, ctx.baseCommit)).map((e) => [e.path, e.oid]));
+  const blobs = await catFileBatch(
+    ctx.repoRoot,
+    readers.flatMap((p) => oids.has(p) ? [oids.get(p)] : [])
+  );
+  for (const path of readers) {
+    const oid = oids.get(path);
+    const blob = oid ? blobs.get(oid) : void 0;
+    if (!oid || !blob) continue;
+    const parsed = await parseCached(ctx.parseCache, path, oid, blob.content);
+    if (parsed.skipped) continue;
+    for (const r of resolveAll("base", path, parsed, ctx.index)) {
+      const list = r.resolved ? out2.get(r.resolved) : void 0;
+      if (list) list.push({ file: path, line: r.line });
+    }
+  }
+  for (const list of out2.values()) list.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  return out2;
+}
+
 // ../analysis/src/changes/index.ts
 function laneRefs(files) {
   const all = [...files];
@@ -37974,7 +38377,17 @@ async function computeCommitChangeSet(laneId, worktree, commit, ctx) {
     after.set(f.path, a.content);
     if (f.oldPath) overlay.set(f.oldPath, null);
     overlay.set(f.path, a.parsed && !a.parsed.skipped ? toIndexed(a.parsed) : null);
-    versions.push({ file: { ...f, hunks: hunks.get(f.path) ?? hunks.get(oldPath) ?? [] }, oldPath, b, a });
+    const contentHash = f.status === "D" ? void 0 : blobs.get(`${commit}:${f.path}`)?.oid || void 0;
+    versions.push({
+      file: {
+        ...f,
+        hunks: hunks.get(f.path) ?? hunks.get(oldPath) ?? [],
+        ...contentHash ? { contentHash } : {}
+      },
+      oldPath,
+      b,
+      a
+    });
   }
   const view = ctx.index.overlay(overlay);
   const diffs = versions.map(
@@ -38277,7 +38690,31 @@ async function analyze(o) {
     }),
     [...all.filter((c) => c.lanes.every((l) => involved.has(l))), ...clashes.filter((c) => c.rule === "R10")]
   );
-  return { clashes, plan, labels, combined };
+  return { clashes, plan, labels, combined, ...await triageOf(o, ctx, mine, [...sets.values()], clashes) };
+}
+async function triageOf(o, ctx, mine, sets, clashes) {
+  try {
+    const uses = await baseUses(
+      ctx,
+      mine.symbolChanges.map((c) => c.symbolId)
+    );
+    return {
+      triage: triage({
+        subject: { kind: "pr", id: String(o.pull.number) },
+        lane: mine,
+        others: sets.filter((s) => s.laneId !== mine.laneId),
+        clashes,
+        baseUses: (id) => uses.get(id) ?? [],
+        migration: isMigrationPath,
+        now: o.now
+      })
+    };
+  } catch (err2) {
+    o.log(
+      `::notice::Lanekeeper: no blast-radius triage this time: ${err2 instanceof Error ? err2.message : String(err2)}`
+    );
+    return {};
+  }
 }
 function riskyPairs(o, clashes, overlap) {
   const worst = (n) => Math.max(-1, ...clashes.filter((c) => c.lanes.includes(laneOf(n))).map((c) => SEVERITY_RANK[c.severity]));
@@ -38522,6 +38959,8 @@ var InputsSchema = external_exports.object({
   /** Defaults to the config file's `ci.maxPairs` (6). */
   maxPairs: external_exports.coerce.number().int().min(0).max(50).optional(),
   failOn: external_exports.enum(["high", "warn", "never"]).default("high"),
+  /** Fail the job on a blast radius at or above this tier (PLAN-V3 F1); off by default. */
+  failOnTriage: external_exports.enum(["needs_human", "coordinated", "never"]).default("never"),
   cloudToken: optional2,
   /**
    * Lanekeeper API base for team reporting. No default: there is no hosted service yet, and a token must never go
@@ -38540,6 +38979,7 @@ var NAMES = {
   buildCommand: "build-command",
   maxPairs: "max-pairs",
   failOn: "fail-on",
+  failOnTriage: "fail-on-triage",
   cloudToken: "cloud-token",
   cloudApiUrl: "cloud-api-url",
   config: "config",
@@ -38732,13 +39172,13 @@ function verdictOf(a) {
 function shouldFail(a, failOn) {
   return failOn !== "never" && a.clashes.some((c) => SEVERITY_RANK[c.severity] >= SEVERITY_RANK[failOn]);
 }
-function stateOf(a) {
-  return hex16(
-    JSON.stringify([
-      a.clashes.filter((c) => c.rule !== "R10").map((c) => [c.id, c.severity]).sort(),
-      a.plan.order
-    ])
-  );
+function stateOf(a, triage2) {
+  const parts2 = [
+    a.clashes.filter((c) => c.rule !== "R10").map((c) => [c.id, c.severity]).sort(),
+    a.plan.order
+  ];
+  if (triage2) parts2.push([triage2.tier, triage2.reasons.map((r) => `${r.code} ${r.symbolId ?? ""}`).sort()]);
+  return hex16(JSON.stringify(parts2));
 }
 var BUILDS_HEADING = "**Built and tested together:**";
 function hasBuildResults(body2) {
@@ -38767,7 +39207,7 @@ function where(c, mine) {
   if (locs.length) return locs.map((l) => code(`${l.file}${l.line ? `:${l.line}` : ""}`, true)).join(", ");
   return c.files.length ? c.files.map((f) => code(f, true)).join(", ") : "\u2014";
 }
-function headline(a, mine, checked) {
+function headline(a, mine, checked, triage2) {
   const verdict = verdictOf(a);
   const withWhom = (sev) => [...new Set(a.clashes.filter((c) => c.severity === sev).map((c) => others(c, mine, a.labels)))].join(
     ", "
@@ -38777,12 +39217,79 @@ function headline(a, mine, checked) {
     return `\u274C **Breaks with ${withWhom("high")}**: ${n} high-severity clash${n === 1 ? "" : "es"}.`;
   }
   if (verdict === "coordinate") return `\u26A0\uFE0F **Coordinate with ${withWhom("warn")}** before merging.`;
-  return `\u2705 **Safe to merge**: no clashes with the ${checked} other open pull request${checked === 1 ? "" : "s"} into this base.`;
+  const peers = `the ${checked} other open pull request${checked === 1 ? "" : "s"}`;
+  if (triage2?.tier === "needs_human")
+    return `\u26A0\uFE0F **Needs review**: no clashes with ${peers}, but its blast radius needs a human.`;
+  if (triage2?.tier === "coordinated")
+    return `\u2705 **No clashes** with ${peers} into this base; its blast radius is coordinated.`;
+  return `\u2705 **Safe to merge**: no clashes with ${peers} into this base.`;
+}
+var CHANGE_TEXT = {
+  added: "added",
+  removed: "removed",
+  body_changed: "body changed",
+  signature_changed: "signature changed",
+  renamed: "renamed",
+  moved: "moved"
+};
+var MAX_USERS_SHOWN = 5;
+function specialText(c) {
+  switch (c.kind) {
+    case "migration":
+      return `migration ${code(c.file)}`;
+    case "route":
+      return `route ${code(`${c.method} ${c.path}`)} in ${code(c.file)}`;
+    case "env":
+      return `environment variable ${code(c.name)} in ${code(c.file)}`;
+    case "dependency":
+      return `dependency ${code(c.name)}${c.before || c.after ? ` ${code(c.before ?? "none")} \u2192 ${code(c.after ?? "removed")}` : ""}`;
+    case "lockfile":
+      return `lockfile ${code(c.file)}`;
+  }
+}
+function triageSection(t, labels) {
+  const lines = [`**Blast radius: ${TRIAGE_TIER_TEXT[t.tier]}**. ${TRIAGE_TIER_MEANS[t.tier]}`, ""];
+  const byCode = /* @__PURE__ */ new Map();
+  for (const r of t.reasons) {
+    const entry = byCode.get(r.code) ?? { symbols: [], details: [] };
+    if (r.symbolId) entry.symbols.push(r.symbolId);
+    if (r.detail) entry.details.push(r.detail);
+    byCode.set(r.code, entry);
+  }
+  for (const [reason, { symbols, details }] of byCode) {
+    const subjects = [...symbols.map((x) => code(x)), ...details.map((x) => cell(x))];
+    const text = TRIAGE_REASON_TEXT[reason];
+    lines.push(
+      `- ${subjects.length ? `${text.replace(/\.$/, "")}: ${subjects.join(", ")}` : text.endsWith(".") ? text : `${text}.`}`
+    );
+  }
+  if (t.policyTags.length) lines.push(`- Policy tags: ${t.policyTags.map((x) => cell(x)).join(", ")}`);
+  lines.push("");
+  if (t.apiChanges.length) {
+    lines.push("| Symbol | Change | Updated here | Still used in |", "|---|---|---|---|");
+    for (const c of t.apiChanges) {
+      const shown = c.usersElsewhere.slice(0, MAX_USERS_SHOWN).map((u) => {
+        const where2 = u.where === "base" ? "base" : cell(labels[u.laneId ?? ""] ?? u.laneId ?? "");
+        return `${code(`${u.file}:${u.line}`, true)} (${where2})`;
+      });
+      const more = c.usersElsewhereTotal - shown.length;
+      const users = shown.length ? `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}` : more > 0 ? `${more} uses` : "\u2014";
+      lines.push(
+        `| ${code(c.symbolId, true)} | ${CHANGE_TEXT[c.changeType] ?? c.changeType} | ${c.usersUpdatedHere} | ${users} |`
+      );
+    }
+    lines.push("");
+  }
+  if (t.special.length) {
+    lines.push(`**Special changes:** ${t.special.map(specialText).join("; ")}`, "");
+  }
+  return lines;
 }
 function commentBody(a, pull, checked, opts = {}) {
   const mine = laneOf(pull.number);
-  const stateLine = `<!-- lanekeeper:state ${stateOf(a)} -->`;
-  const lines = [MARKER, "### Lanekeeper", "", headline(a, mine, checked), ""];
+  const stateLine = `<!-- lanekeeper:state ${stateOf(a, opts.triage)} -->`;
+  const lines = [MARKER, "### Lanekeeper", "", headline(a, mine, checked, opts.triage), ""];
+  if (opts.triage) lines.push(...triageSection(opts.triage, a.labels));
   if (a.clashes.length) {
     lines.push("| Severity | Clash | With | Where |", "|---|---|---|---|");
     for (const c of a.clashes)
@@ -38858,12 +39365,12 @@ ${c.suggestion}`
     }))
   );
 }
-function checkRun(a, pull, body2, failOn) {
+function checkRun(a, pull, body2, failOn, triageFails2 = false) {
   const verdict = verdictOf(a);
   return {
     name: "Lanekeeper",
     headSha: pull.headSha,
-    conclusion: shouldFail(a, failOn) ? "failure" : verdict === "safe" ? "success" : "neutral",
+    conclusion: shouldFail(a, failOn) || triageFails2 ? "failure" : verdict === "safe" ? "success" : "neutral",
     title: verdict === "safe" ? "No clashes with other open pull requests" : `${a.clashes.length} clash${a.clashes.length === 1 ? "" : "es"} with other open pull requests`,
     summary: body2.replace(MARKER, ""),
     annotations: annotations(a, pull)
@@ -38928,7 +39435,9 @@ async function reportToCloud(o) {
         prNumber: o.pull.number,
         headSha: o.pull.headSha,
         verdict,
-        report: cloudReport(o.analysis, o.pull)
+        report: cloudReport(o.analysis, o.pull),
+        // The blast radius (PLAN-V3 F1): names and counts the engine computed, no code.
+        ...o.analysis.triage ? { triage: o.analysis.triage } : {}
       })
     });
     if (!res.ok) {
@@ -39081,6 +39590,10 @@ function cloudLink(ctx, pull, inputs, write, notes) {
   }
   return null;
 }
+var TIER_RANK2 = { contained: 0, coordinated: 1, needs_human: 2 };
+function triageFails(a, level) {
+  return level !== "never" && a.triage !== void 0 && TIER_RANK2[a.triage.tier] >= TIER_RANK2[level];
+}
 async function onPullRequest(ctx, pull, inputs, gh, now, write, env, fetchImpl) {
   const open2 = (await gh.openPulls(pull.baseRef)).filter(
     (p) => p.number !== pull.number && (inputs.includeDrafts || !p.draft)
@@ -39124,10 +39637,13 @@ async function onPullRequest(ctx, pull, inputs, gh, now, write, env, fetchImpl) 
     env
   });
   await report(ctx, pull, a, others2.length, inputs, gh, write, { cloud, notes, fetchImpl });
-  return shouldFail(a, inputs.failOn) ? 1 : 0;
+  return shouldFail(a, inputs.failOn) || triageFails(a, inputs.failOnTriage) ? 1 : 0;
 }
 async function report(ctx, pull, a, checked, inputs, gh, write, opts) {
-  const body2 = commentBody(a, pull, checked, { notes: opts.notes });
+  const body2 = commentBody(a, pull, checked, {
+    notes: opts.notes,
+    ...a.triage ? { triage: a.triage } : {}
+  });
   if (inputs.mode !== "check") {
     try {
       const existing = await gh.findComment(pull.number, MARKER);
@@ -39137,7 +39653,7 @@ async function report(ctx, pull, a, checked, inputs, gh, write, opts) {
     }
   }
   if (inputs.mode !== "comment") {
-    const run3 = checkRun(a, pull, body2, inputs.failOn);
+    const run3 = checkRun(a, pull, body2, inputs.failOn, triageFails(a, inputs.failOnTriage));
     try {
       await gh.createCheckRun(run3);
     } catch (err2) {
@@ -39149,7 +39665,12 @@ async function report(ctx, pull, a, checked, inputs, gh, write, opts) {
   if (ctx.stepSummary) appendFileSync2(ctx.stepSummary, `${body2.replace(MARKER, "")}
 `);
   if (ctx.output) {
-    const outputs = { verdict: verdictOf(a), clashes: String(a.clashes.length), state: stateOf(a) };
+    const outputs = {
+      verdict: verdictOf(a),
+      clashes: String(a.clashes.length),
+      state: stateOf(a, a.triage),
+      "triage-tier": a.triage?.tier ?? "none"
+    };
     appendFileSync2(
       ctx.output,
       Object.entries(outputs).map(([k, v]) => `${k}=${v}
@@ -39186,14 +39707,17 @@ async function onPush(ctx, branch, inputs, gh, now, write) {
       context
     });
     const existing = await gh.findComment(pull.number, MARKER);
-    const changed = existing ? stateInComment(existing.body) !== stateOf(a) : verdictOf(a) !== "safe";
+    const changed = existing ? stateInComment(existing.body) !== stateOf(a, a.triage) : verdictOf(a) !== "safe";
     if (!changed) continue;
     try {
       const dropped = existing ? hasBuildResults(existing.body) : false;
       await gh.writeComment(
         pull.number,
         existing,
-        commentBody(a, pull, present.length - 1, { droppedBuilds: dropped })
+        commentBody(a, pull, present.length - 1, {
+          droppedBuilds: dropped,
+          ...a.triage ? { triage: a.triage } : {}
+        })
       );
       write(`#${pull.number}: ${verdictOf(a)} (comment updated)`);
     } catch (err2) {
